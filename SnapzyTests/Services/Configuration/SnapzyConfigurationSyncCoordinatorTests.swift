@@ -289,6 +289,43 @@ final class SnapzyConfigurationSyncCoordinatorTests: XCTestCase {
     _ = try await backgroundTask.value
   }
 
+  func testFailedSyncRecordsSignatureToAvoidRetryStormOnUnrelatedDefaultsChanges() async throws {
+    enum WriteError: LocalizedError {
+      case readOnlyTarget
+      var errorDescription: String? { "Read-only file system" }
+    }
+
+    let notificationCenter = NotificationCenter()
+    var syncCount = 0
+    var currentSignature = "settings-v1"
+    let coordinator = makeCoordinator(
+      notificationCenter: notificationCenter,
+      debounceInterval: 0.01,
+      sync: {
+        syncCount += 1
+        throw WriteError.readOnlyTarget
+      },
+      currentSettingsSignature: { currentSignature }
+    )
+    defer { coordinator.stop() }
+
+    coordinator.start()
+    XCTAssertThrowsError(try coordinator.syncNow(reason: .manual))
+    XCTAssertEqual(syncCount, 1)
+
+    // Unrelated UserDefaults notifications with unchanged exported signature should not retry.
+    notificationCenter.post(name: UserDefaults.didChangeNotification, object: nil)
+    notificationCenter.post(name: UserDefaults.didChangeNotification, object: nil)
+    try await Task.sleep(nanoseconds: 80_000_000)
+    XCTAssertEqual(syncCount, 1)
+
+    // Once an exported setting actually changes, sync retries once for the new signature.
+    currentSignature = "settings-v2"
+    notificationCenter.post(name: UserDefaults.didChangeNotification, object: nil)
+    try await Task.sleep(nanoseconds: 80_000_000)
+    XCTAssertEqual(syncCount, 2)
+  }
+
   private func makeCoordinator(
     notificationCenter: NotificationCenter = NotificationCenter(),
     debounceInterval: TimeInterval = 0.01,

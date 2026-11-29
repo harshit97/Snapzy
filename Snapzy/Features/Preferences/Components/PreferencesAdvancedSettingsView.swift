@@ -356,6 +356,12 @@ struct AdvancedSettingsView: View {
       }
     } catch {
       DiagnosticLogger.shared.logError(.preferences, error, "Open config.toml sync failed")
+      let fallbackURL = service.resolvedConfigFileURL
+      if FileManager.default.fileExists(atPath: fallbackURL.path) {
+        openConfigFile(at: fallbackURL)
+      } else {
+        showNotice(error.localizedDescription, fallback: L10n.PreferencesAdvanced.openConfigUnavailable, style: .error)
+      }
     }
   }
 

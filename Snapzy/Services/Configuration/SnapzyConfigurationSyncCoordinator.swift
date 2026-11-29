@@ -306,6 +306,7 @@ final class SnapzyConfigurationSyncCoordinator: ObservableObject {
   private func updateFailureStatus(_ error: Error, sequence: Int) {
     guard sequence >= latestStatusSequence else { return }
     latestStatusSequence = sequence
+    lastAttemptedSettingsSignature = currentSettingsSignature()
     status = .failed(error.localizedDescription)
   }
 
@@ -313,7 +314,7 @@ final class SnapzyConfigurationSyncCoordinator: ObservableObject {
     activeSyncCount = max(0, activeSyncCount - 1)
     guard activeSyncCount == 0, needsFollowUpSync else { return }
 
-    let syncedSignature = result?.exportedSettingsSignature
+    let syncedSignature = result?.exportedSettingsSignature ?? lastAttemptedSettingsSignature
     let needsSync = syncedSignature == nil || currentSettingsSignature() != syncedSignature
     needsFollowUpSync = false
     if needsSync {

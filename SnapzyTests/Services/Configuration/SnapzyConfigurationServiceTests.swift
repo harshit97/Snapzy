@@ -474,6 +474,214 @@ final class SnapzyConfigurationServiceTests: XCTestCase {
     XCTAssertEqual(document.value(at: "quick_access", "animation_style")?.stringValue, "scale")
   }
 
+  func testSyncManagedConfigPreservesRelativeSymlinkAndReturnsLogicalURL() throws {
+    try withRestoredLastAppliedSignature {
+      let root = temporaryHomeDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let targetURL = root
+        .appendingPathComponent("dotfiles/snapzy/.config/snapzy", isDirectory: true)
+        .appendingPathComponent("config.toml")
+      let symlinkDir = root.appendingPathComponent("home/.config/snapzy", isDirectory: true)
+      let symlinkURL = symlinkDir.appendingPathComponent("config.toml")
+      let staleSource = "schema_version = 1\n"
+
+      try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+      try staleSource.write(to: targetURL, atomically: true, encoding: .utf8)
+      try FileManager.default.createSymbolicLink(
+        atPath: symlinkURL.path,
+        withDestinationPath: "../../../dotfiles/snapzy/.config/snapzy/config.toml"
+      )
+      SnapzyConfigurationAutoImporter.markCurrentFileApplied(staleSource)
+
+      let result = try SnapzyConfigurationService.shared.syncManagedConfigIfSafe(at: symlinkURL)
+
+      XCTAssertEqual(result.status, .synced)
+      XCTAssertEqual(result.fileURL.path, symlinkURL.path)
+      XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+      XCTAssertEqual(
+        try FileManager.default.destinationOfSymbolicLink(atPath: symlinkURL.path),
+        "../../../dotfiles/snapzy/.config/snapzy/config.toml"
+      )
+      let updatedTarget = try String(contentsOf: targetURL, encoding: .utf8)
+      XCTAssertNotEqual(updatedTarget, staleSource)
+      XCTAssertEqual(try String(contentsOf: symlinkURL, encoding: .utf8), updatedTarget)
+    }
+  }
+
+  func testAllWriteEntrypointsPreserveSymlinkAndReturnLogicalURL() throws {
+    try withRestoredLastAppliedSignature {
+      let root = temporaryHomeDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let targetURL = root.appendingPathComponent("dotfiles/config.toml")
+      let symlinkURL = root.appendingPathComponent("home/.config/snapzy/config.toml")
+      let backupURL = root.appendingPathComponent("backup.toml")
+      let initialSource = "schema_version = 1\n\n[general]\nplay_sounds = false\n"
+
+      try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: symlinkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try initialSource.write(to: targetURL, atomically: true, encoding: .utf8)
+      try "schema_version = 1\n".write(to: backupURL, atomically: true, encoding: .utf8)
+      try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+      // 1. Confirmed sync
+      let preview = try SnapzyConfigurationService.shared.prepareManagedConfigForOpening(at: symlinkURL)
+      XCTAssertEqual(preview.status, .needsConfirmation)
+      let confirmedURL = try SnapzyConfigurationService.shared.syncManagedConfigToCurrentSettingsIfUnchanged(
+        at: symlinkURL,
+        expectedFileSignature: preview.observedFileSignature
+      )
+      XCTAssertEqual(confirmedURL.path, symlinkURL.path)
+      XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+
+      // 2. replaceManagedConfig
+      let replacedURL = try SnapzyConfigurationService.shared.replaceManagedConfig(
+        with: initialSource,
+        at: symlinkURL
+      )
+      XCTAssertEqual(replacedURL.path, symlinkURL.path)
+      XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+      XCTAssertEqual(try String(contentsOf: targetURL, encoding: .utf8), initialSource)
+
+      // 3. export(to:)
+      try SnapzyConfigurationService.shared.export(to: symlinkURL)
+      XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+      XCTAssertNotEqual(try String(contentsOf: targetURL, encoding: .utf8), initialSource)
+
+      // 4. importBackupReplacingManagedConfig
+      let importResult = try SnapzyConfigurationService.shared.importBackupReplacingManagedConfig(
+        from: backupURL,
+        managedConfigURL: symlinkURL
+      )
+      XCTAssertFalse(importResult.hasErrors)
+      XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+      XCTAssertEqual(try String(contentsOf: targetURL, encoding: .utf8), "schema_version = 1\n")
+    }
+  }
+
+  func testFileWriterPreservesMultiHopChainAndPosixPermissions() throws {
+    let root = temporaryHomeDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let targetURL = root.appendingPathComponent("real/config.toml")
+    let hop2URL = root.appendingPathComponent("hop2/config.toml")
+    let hop1URL = root.appendingPathComponent("hop1/config.toml")
+
+    try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: hop2URL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: hop1URL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "schema_version = 1\n".write(to: targetURL, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+    try FileManager.default.createSymbolicLink(at: hop2URL, withDestinationURL: targetURL)
+    try FileManager.default.createSymbolicLink(at: hop1URL, withDestinationURL: hop2URL)
+
+    let updated = "schema_version = 1\n\n[general]\nplay_sounds = false\n"
+    try SnapzyConfigurationFileWriter.write(updated, to: hop1URL)
+
+    XCTAssertTrue(isSymbolicLink(at: hop1URL))
+    XCTAssertTrue(isSymbolicLink(at: hop2URL))
+    XCTAssertEqual(try String(contentsOf: targetURL, encoding: .utf8), updated)
+    let permissions = try FileManager.default.attributesOfItem(atPath: targetURL.path)[.posixPermissions] as? Int
+    XCTAssertEqual(permissions, 0o600)
+  }
+
+  func testEnsureConfigExistsMaterializesDanglingSymlinkTargetWithoutClobberingLink() throws {
+    let root = temporaryHomeDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let targetDir = root.appendingPathComponent("dotfiles", isDirectory: true)
+    let targetURL = targetDir.appendingPathComponent("config.toml")
+    let symlinkDir = root.appendingPathComponent("home/.config/snapzy", isDirectory: true)
+    let symlinkURL = symlinkDir.appendingPathComponent("config.toml")
+
+    try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+    let returnedURL = try SnapzyConfigurationService.shared.ensureConfigExists(at: symlinkURL)
+
+    XCTAssertEqual(returnedURL.path, symlinkURL.path)
+    XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: targetURL.path))
+  }
+
+  func testFileWriterRejectsDanglingSymlinkWithMissingParentWithoutClobberingLink() throws {
+    let root = temporaryHomeDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let missingDir = root.appendingPathComponent("unmounted/dotfiles", isDirectory: true)
+    let targetURL = missingDir.appendingPathComponent("config.toml")
+    let symlinkDir = root.appendingPathComponent("home/.config/snapzy", isDirectory: true)
+    let symlinkURL = symlinkDir.appendingPathComponent("config.toml")
+
+    try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+    XCTAssertThrowsError(try SnapzyConfigurationFileWriter.write("schema_version = 1\n", to: symlinkURL))
+    XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: missingDir.path))
+  }
+
+  func testFileWriterRejectsSymlinkLoopAndDirectoryTargetWithoutClobberingLink() throws {
+    let root = temporaryHomeDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    let loopA = root.appendingPathComponent("loop-a.toml")
+    let loopB = root.appendingPathComponent("loop-b.toml")
+    try FileManager.default.createSymbolicLink(at: loopA, withDestinationURL: loopB)
+    try FileManager.default.createSymbolicLink(at: loopB, withDestinationURL: loopA)
+
+    XCTAssertThrowsError(try SnapzyConfigurationFileWriter.write("schema_version = 1\n", to: loopA)) { error in
+      XCTAssertEqual((error as? POSIXError)?.code, .ELOOP)
+    }
+    XCTAssertTrue(isSymbolicLink(at: loopA))
+
+    let dirTarget = root.appendingPathComponent("real-dir", isDirectory: true)
+    let dirSymlink = root.appendingPathComponent("dir-link.toml")
+    try FileManager.default.createDirectory(at: dirTarget, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: dirSymlink, withDestinationURL: dirTarget)
+
+    XCTAssertThrowsError(try SnapzyConfigurationFileWriter.write("schema_version = 1\n", to: dirSymlink)) { error in
+      XCTAssertEqual((error as? POSIXError)?.code, .EISDIR)
+    }
+    XCTAssertTrue(isSymbolicLink(at: dirSymlink))
+  }
+
+  func testFileWriterPreservesSymlinkWhenTargetDirectoryIsReadOnly() throws {
+    let root = temporaryHomeDirectory()
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.appendingPathComponent("store").path)
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let storeDir = root.appendingPathComponent("store", isDirectory: true)
+    let targetURL = storeDir.appendingPathComponent("config.toml")
+    let symlinkDir = root.appendingPathComponent("home/.config/snapzy", isDirectory: true)
+    let symlinkURL = symlinkDir.appendingPathComponent("config.toml")
+    let originalSource = "schema_version = 1\n"
+
+    try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+    try originalSource.write(to: targetURL, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: targetURL.path)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: storeDir.path)
+    try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+    XCTAssertThrowsError(try SnapzyConfigurationFileWriter.write("schema_version = 1\n\n[general]\nplay_sounds = false\n", to: symlinkURL))
+    XCTAssertTrue(isSymbolicLink(at: symlinkURL))
+    XCTAssertEqual(try String(contentsOf: targetURL, encoding: .utf8), originalSource)
+  }
+
+  private func isSymbolicLink(at url: URL) -> Bool {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+      return false
+    }
+    return (attributes[.type] as? FileAttributeType) == .typeSymbolicLink
+  }
+
   private func temporaryHomeDirectory() -> URL {
     FileManager.default.temporaryDirectory
       .appendingPathComponent("snapzy-config-service-\(UUID().uuidString)", isDirectory: true)
